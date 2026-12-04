@@ -1,18 +1,21 @@
-"""Build a naoqi-meshes release: Aldebaran's NAO meshes as OBJ + PNG, in an encrypted zip.
+"""Build a naoqi-meshes release: Aldebaran's robot meshes as OBJ + PNG, one encrypted zip per robot.
 
-Run by the maintainer, in a terminal:
+Run by the maintainer, in a terminal, once per robot into the same build/out/:
 
-    uv run build.py --release r1
+    uv run build.py --release r2 --robot nao
+    uv run build.py --release r2 --robot pepper
 
-1. Gets Aldebaran's pinned installer (or --installer PATH) and checks its hashes.
+1. Gets the robot's pinned Aldebaran installer (or --installer PATH) and checks its hashes.
 2. Runs it in text mode on your terminal: you read and accept Aldebaran's license there.
    On Linux x86_64 it runs natively; elsewhere (macOS) in an arm64 Debian container under
    QEMU user-mode emulation (Docker Desktop's Rosetta can't run this installer).
-3. Converts the 39 URDF visual meshes (Collada) to OBJ parts with PNG textures or flat colors.
-4. Writes manifest.json, NOTICE and LICENSE, zips them with the password, writes SHA256SUMS.
+3. Converts the robot's URDF visual meshes (Collada: 39 for the NAO, 47 for the Pepper) to OBJ
+   parts with PNG textures or flat colors.
+4. Writes manifest.json, NOTICE and LICENSE, zips them with the password, and writes SHA256SUMS
+   over every archive of the release in build/out/ and the LICENSE.
 
-The install is kept in build/prefix: `--prefix build/prefix` reuses it without running the
-installer again. Publishing is by hand: `gh release create r1 build/out/*`.
+Each robot's install is kept in build/prefix-<robot>: `--prefix build/prefix-nao` reuses it
+without running the installer again. Publishing is by hand: `gh release create r2 build/out/*`.
 """
 
 import argparse
@@ -24,6 +27,7 @@ import shutil
 import subprocess
 import sys
 import urllib.request
+from dataclasses import dataclass
 from pathlib import Path
 
 import collada
@@ -34,17 +38,7 @@ from PIL import Image
 HERE = Path(__file__).resolve().parent
 BUILD = HERE / "build"
 
-INSTALLER_NAME = "naomeshes-0.6.7-linux-x64-installer.run"
-INSTALLER_URL = (
-    "https://github.com/ros-naoqi/nao_meshes_installer/raw/"
-    f"f2bf5251b232551f992c73740b128684ba3fe328/{INSTALLER_NAME}"
-)
-INSTALLER_MD5 = "5f897a3328f217bae6c0ed2a934e524c"
-INSTALLER_SHA256 = "15baf4609b9efca07bcc6195d9bbdcc8cc31905a50835aed5386a3afcb45ff59"
-LICENSE_URL = (
-    "https://raw.githubusercontent.com/ros-naoqi/nao_meshes/"
-    "7c5b9f3a880fe38552459214157dcf1969812f4c/LICENSE"
-)
+# The CC BY-NC-ND 4.0 text, identical byte for byte in ros-naoqi/nao_meshes and pepper_meshes.
 LICENSE_SHA256 = "993af1e3328c63ad28770c756d6133fcf2f76d5e48c4a0bf6720057b3d872310"
 
 # The same constant as naoqi-viewer's meshes.py: a gate, not a secret.
@@ -53,32 +47,98 @@ PASSWORD = "naoqi-meshes:cc-by-nc-nd-4.0:accepted"
 # debian:bookworm-slim (multi-arch index), for running the installer under QEMU.
 DEBIAN_IMAGE = "debian:bookworm-slim@sha256:7c7b2c966bc9ee8cedfeef67e0e279108992c77681fa595db4a9d65c06ccc587"
 
-# Every <visual> mesh of the NAO URDF (ros-naoqi/nao_robot,
-# nao_description/urdf/naoV50_generated_urdf/nao.urdf), relative to nao_meshes/meshes/.
-VISUAL_MESHES = (
-    "V40/HeadYaw.dae", "V40/HeadPitch.dae",
-    "V40/LHipYawPitch.dae", "V40/LHipRoll.dae", "V40/LHipPitch.dae", "V40/LKneePitch.dae",
-    "V40/LAnklePitch.dae", "V40/LAnkleRoll.dae",
-    "V40/RHipYawPitch.dae", "V40/RHipRoll.dae", "V40/RHipPitch.dae", "V40/RKneePitch.dae",
-    "V40/RAnklePitch.dae", "V40/RAnkleRoll.dae",
-    "V40/Torso.dae",
-    "V40/LShoulderPitch.dae", "V40/LShoulderRoll.dae", "V40/LElbowRoll.dae", "V40/LWristYaw.dae",
-    "V40/RShoulderPitch.dae", "V40/RShoulderRoll.dae", "V40/RElbowRoll.dae", "V40/RWristYaw.dae",
-    "V40/LFinger11.dae", "V40/LFinger12.dae", "V40/LFinger13.dae",
-    "V40/LFinger21.dae", "V40/LFinger22.dae", "V40/LFinger23.dae",
-    "V40/LThumb1.dae", "V40/LThumb2.dae",
-    "V40/RFinger11.dae", "V40/RFinger12.dae", "V40/RFinger13.dae",
-    "V40/RFinger21.dae", "V40/RFinger22.dae", "V40/RFinger23.dae",
-    "V40/RThumb1.dae", "V40/RThumb2.dae",
-)  # fmt: skip
-URDF_SCALE = 0.1  # <mesh scale="0.1 0.1 0.1"> on every visual
-# The installer's mesh set these come from (meshes/V40/), the one the V5 URDF uses.
-MESH_SET = "V40"
+URDF_SCALE = 0.1  # <mesh scale="0.1 0.1 0.1"> on every visual, both robots
+
+_ARMS = ("ShoulderPitch", "ShoulderRoll", "ElbowRoll", "WristYaw")
 
 
-def archive_name(release: str) -> str:
-    """The archive's stem, which is also its top folder: naoqi-meshes-V40-r1."""
-    return f"naoqi-meshes-{MESH_SET}-{release}"
+@dataclass(frozen=True)
+class Robot:
+    """A robot's meshes: Aldebaran's pinned installer, its license, and the URDF's visuals."""
+
+    installer_name: str
+    installer_url: str
+    installer_md5: str
+    installer_sha256: str
+    license_url: str
+    # The installer's meshes/ subfolder these come from, which the manifest keys start with.
+    source_folder: str
+    # The mesh set's name in the archive's: naoqi-meshes-<mesh_set>-r<N>.
+    mesh_set: str
+    # Every <visual> mesh of the robot's URDF, relative to <package>/meshes/.
+    visual_meshes: tuple[str, ...]
+    torso_bounds: tuple[float, float]  # m, each side of the torso once scaled
+    name: str
+
+
+ROBOTS: dict[str, Robot] = {
+    "nao": Robot(
+        name="NAO",
+        installer_name="naomeshes-0.6.7-linux-x64-installer.run",
+        installer_url=(
+            "https://github.com/ros-naoqi/nao_meshes_installer/raw/"
+            "f2bf5251b232551f992c73740b128684ba3fe328/naomeshes-0.6.7-linux-x64-installer.run"
+        ),
+        installer_md5="5f897a3328f217bae6c0ed2a934e524c",
+        installer_sha256="15baf4609b9efca07bcc6195d9bbdcc8cc31905a50835aed5386a3afcb45ff59",
+        license_url=(
+            "https://raw.githubusercontent.com/ros-naoqi/nao_meshes/"
+            "7c5b9f3a880fe38552459214157dcf1969812f4c/LICENSE"
+        ),
+        # The meshes the NAO V5 URDF uses (ros-naoqi/nao_robot,
+        # nao_description/urdf/naoV50_generated_urdf/nao.urdf).
+        source_folder="V40",
+        mesh_set="V40",
+        visual_meshes=tuple(
+            f"V40/{m}.dae"
+            for m in (
+                "HeadYaw", "HeadPitch",
+                "LHipYawPitch", "LHipRoll", "LHipPitch", "LKneePitch", "LAnklePitch", "LAnkleRoll",
+                "RHipYawPitch", "RHipRoll", "RHipPitch", "RKneePitch", "RAnklePitch", "RAnkleRoll",
+                "Torso",
+                *(f"L{a}" for a in _ARMS), *(f"R{a}" for a in _ARMS),
+                *(f"{s}Finger{f}{k}" for s in "LR" for f in (1, 2) for k in (1, 2, 3)),
+                *(f"{s}Thumb{k}" for s in "LR" for k in (1, 2)),
+            )
+        ),
+        torso_bounds=(0.05, 0.30),
+    ),
+    "pepper": Robot(
+        name="Pepper",
+        installer_name="peppermeshes-0.2.0-linux-x64-installer.run",
+        installer_url=(
+            "https://github.com/ros-naoqi/pepper_meshes_installer/raw/"
+            "bd833d96b78f874cbf958d8634b8f38284b7da0d/peppermeshes-0.2.0-linux-x64-installer.run"
+        ),
+        installer_md5="9e78f24b52838e704210881f92c0983d",
+        installer_sha256="51c7bd7bcb4f4f4c0d4d4718d57574ceca43fc87c89f44a5649b55c1b21677da",
+        license_url=(
+            "https://raw.githubusercontent.com/ros-naoqi/pepper_meshes/"
+            "07ec616764a4e1d914766cc8077d046479cf4014/LICENSE"
+        ),
+        # The meshes the Pepper 1.0 URDF uses (ros-naoqi/pepper_robot,
+        # pepper_description/urdf/pepper1.0_generated_urdf/pepper.urdf).
+        source_folder="1.0",
+        mesh_set="pepper-1.0",
+        visual_meshes=tuple(
+            f"1.0/{m}.dae"
+            for m in (
+                "HeadYaw", "HeadPitch", "HipRoll", "HipPitch", "KneePitch", "Torso",
+                *(f"L{a}" for a in ("ShoulderPitch", "ShoulderRoll", "ElbowYaw", "ElbowRoll", "WristYaw")),
+                *(f"R{a}" for a in ("ShoulderPitch", "ShoulderRoll", "ElbowYaw", "ElbowRoll", "WristYaw")),
+                *(f"{s}Finger{f}{k}" for s in "LR" for f in (1, 2, 3, 4) for k in (1, 2, 3)),
+                *(f"{s}Thumb{k}" for s in "LR" for k in (1, 2)),
+                "WheelB", "WheelFL", "WheelFR",
+            )
+        ),
+        torso_bounds=(0.05, 0.50),
+    ),
+}  # fmt: skip
+
+
+def archive_name(robot: Robot, release: str) -> str:
+    """The archive's stem, which is also its top folder: naoqi-meshes-V40-r2."""
+    return f"naoqi-meshes-{robot.mesh_set}-{release}"
 
 
 class BuildError(Exception):
@@ -91,13 +151,13 @@ def download(url: str) -> bytes:
         return response.read()
 
 
-def get_installer(local: Path | None) -> Path:
-    data = local.read_bytes() if local else download(INSTALLER_URL)
-    if hashlib.md5(data).hexdigest() != INSTALLER_MD5:
+def get_installer(robot: Robot, local: Path | None) -> Path:
+    data = local.read_bytes() if local else download(robot.installer_url)
+    if hashlib.md5(data).hexdigest() != robot.installer_md5:
         raise BuildError("installer MD5 mismatch")
-    if hashlib.sha256(data).hexdigest() != INSTALLER_SHA256:
+    if hashlib.sha256(data).hexdigest() != robot.installer_sha256:
         raise BuildError("installer SHA-256 mismatch")
-    path = BUILD / INSTALLER_NAME
+    path = BUILD / robot.installer_name
     path.write_bytes(data)
     path.chmod(0o755)
     return path
@@ -177,11 +237,13 @@ def write_obj(path: Path, meshes: list[trimesh.Trimesh], textured: bool) -> None
     path.write_text("\n".join(lines + faces) + "\n")
 
 
-def convert(prefix: Path, folder: Path) -> dict[str, list[dict[str, object]]]:
+def convert(
+    robot: Robot, prefix: Path, folder: Path
+) -> dict[str, list[dict[str, object]]]:
     (folder / "meshes").mkdir(parents=True)
     (folder / "textures").mkdir()
     manifest: dict[str, list[dict[str, object]]] = {}
-    for name in VISUAL_MESHES:
+    for name in robot.visual_meshes:
         path = prefix / "meshes" / name
         # The DAEs reach the installer's texture/ folder with ../ paths, which trimesh's
         # default resolver refuses: the install prefix is ours, so allow them.
@@ -229,20 +291,23 @@ def convert(prefix: Path, folder: Path) -> dict[str, list[dict[str, object]]]:
 
 
 def check(
-    prefix: Path, folder: Path, manifest: dict[str, list[dict[str, object]]]
+    robot: Robot,
+    prefix: Path,
+    folder: Path,
+    manifest: dict[str, list[dict[str, object]]],
 ) -> None:
-    missing = [m for m in VISUAL_MESHES if not manifest.get(m)]
+    missing = [m for m in robot.visual_meshes if not manifest.get(m)]
     if missing:
         raise BuildError(f"meshes without parts: {missing}")
     for parts in manifest.values():
         for part in parts:
             if part["texture"] and not (folder / str(part["texture"])).is_file():
                 raise BuildError(f"missing texture {part['texture']}")
-    torso = trimesh.load(prefix / "meshes" / "V40/Torso.dae", force="scene").dump(
-        concatenate=True
-    )
+    torso_path = prefix / "meshes" / robot.source_folder / "Torso.dae"
+    torso = trimesh.load(torso_path, force="scene").dump(concatenate=True)
     size = (torso.bounds[1] - torso.bounds[0]) * URDF_SCALE
-    if not all(0.05 <= s <= 0.30 for s in size):
+    low, high = robot.torso_bounds
+    if not all(low <= s <= high for s in size):
         raise BuildError(
             f"Torso is {size} m once scaled by {URDF_SCALE}: a unit mix-up?"
         )
@@ -250,13 +315,13 @@ def check(
 
 
 def package(
+    robot: Robot,
     release: str,
-    prefix: Path,
     out: Path,
     manifest: dict[str, list[dict[str, object]]],
     folder: Path,
 ) -> None:
-    license_text = download(LICENSE_URL)
+    license_text = download(robot.license_url)
     if hashlib.sha256(license_text).hexdigest() != LICENSE_SHA256:
         raise BuildError("license text SHA-256 mismatch")
     (folder / "LICENSE").write_bytes(license_text)
@@ -265,10 +330,10 @@ def package(
             {
                 "format": 1,
                 "release": release,
-                "mesh_set": MESH_SET,
+                "mesh_set": robot.mesh_set,
                 "source": {
-                    "installer": INSTALLER_NAME,
-                    "installer_sha256": INSTALLER_SHA256,
+                    "installer": robot.installer_name,
+                    "installer_sha256": robot.installer_sha256,
                 },
                 "meshes": manifest,
             },
@@ -277,22 +342,26 @@ def package(
         + "\n"
     )
     (folder / "NOTICE").write_text(
-        "NAO meshes © Aldebaran, licensed under Creative Commons\n"
+        f"{robot.name} meshes © Aldebaran, licensed under Creative Commons\n"
         "Attribution-NonCommercial-NoDerivatives 4.0 International (CC BY-NC-ND 4.0), see LICENSE.\n"
         "NON-COMMERCIAL use only.\n\n"
-        f"Converted to OBJ and PNG, unchanged otherwise, from Aldebaran's {INSTALLER_NAME}\n"
-        f"(SHA-256 {INSTALLER_SHA256}), distributed by ros-naoqi/nao_meshes_installer.\n"
+        f"Converted to OBJ and PNG, unchanged otherwise, from Aldebaran's {robot.installer_name}\n"
+        f"(SHA-256 {robot.installer_sha256}), distributed by {robot.installer_url.split('/raw/')[0].removeprefix('https://github.com/')}.\n"
     )
-    archive = out / f"{archive_name(release)}.zip"
+    archive = out / f"{archive_name(robot, release)}.zip"
+    if archive.exists():
+        archive.unlink()
     subprocess.run(
         ["zip", "-q", "-r", "-X", "-e", "-P", PASSWORD, str(archive), folder.name],
         cwd=folder.parent,
         check=True,
     )
     (out / "LICENSE").write_bytes(license_text)
+    # One SHA256SUMS for the release: every robot's archive built into out/, and the license.
+    names = sorted(p.name for p in out.glob(f"naoqi-meshes-*-{release}.zip"))
     sums = [
         f"{hashlib.sha256((out / n).read_bytes()).hexdigest()}  {n}"
-        for n in (archive.name, "LICENSE")
+        for n in (*names, "LICENSE")
     ]
     (out / "SHA256SUMS").write_text("\n".join(sums) + "\n")
     print("\n" + "\n".join(sums))
@@ -304,6 +373,12 @@ def main(argv: list[str]) -> int:
     )
     parser.add_argument("--release", required=True, help="the release tag, r<N>")
     parser.add_argument(
+        "--robot",
+        choices=sorted(ROBOTS),
+        default="nao",
+        help="whose meshes to build into the release (default: nao)",
+    )
+    parser.add_argument(
         "--installer", type=Path, help="a local copy of Aldebaran's installer"
     )
     parser.add_argument(
@@ -314,24 +389,28 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     if not (args.release.startswith("r") and args.release[1:].isdigit()):
         parser.error("--release must be r<N>")
+    robot = ROBOTS[args.robot]
     try:
         BUILD.mkdir(exist_ok=True)
         if args.prefix:
             prefix = args.prefix.resolve()
         else:
-            prefix = BUILD / "prefix"
-            run_installer(get_installer(args.installer), prefix)
+            prefix = BUILD / f"prefix-{args.robot}"
+            run_installer(get_installer(robot, args.installer), prefix)
         out = BUILD / "out"
         staging = BUILD / "staging"
-        for path in (out, staging):
-            if path.exists():
-                shutil.rmtree(path)
-        out.mkdir()
-        folder = staging / archive_name(args.release)
-        print("converting")
-        manifest = convert(prefix, folder)
-        check(prefix, folder, manifest)
-        package(args.release, prefix, out, manifest, folder)
+        if staging.exists():
+            shutil.rmtree(staging)
+        # Keep the other robots' archives of this release; drop other releases' assets.
+        out.mkdir(exist_ok=True)
+        for stale in out.iterdir():
+            if not stale.name.endswith(f"-{args.release}.zip"):
+                stale.unlink()
+        folder = staging / archive_name(robot, args.release)
+        print(f"converting the {robot.name} meshes")
+        manifest = convert(robot, prefix, folder)
+        check(robot, prefix, folder, manifest)
+        package(robot, args.release, out, manifest, folder)
         shutil.rmtree(staging)
     except (BuildError, subprocess.CalledProcessError, OSError) as exc:
         print(f"build.py: error: {exc}", file=sys.stderr)

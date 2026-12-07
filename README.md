@@ -2,8 +2,10 @@
 
 Aldebaran's NAO and Pepper meshes, converted to OBJ with PNG textures, published as encrypted archives for [naoqi-viewer](https://github.com/funwithagents/naoqi-viewer)'s `fetch-meshes` command.
 
-> **NAO and Pepper meshes © Aldebaran, licensed under [CC BY-NC-ND 4.0](LICENSE-meshes). Non-commercial use only.**
-> This repository's Apache-2.0 license covers its build script, not the meshes.
+> [!IMPORTANT]
+> **Unofficial.** naoqi-meshes is an independent project. It is not affiliated with or endorsed by Aldebaran or Maxtronics; NAO and Pepper are their trademarks.
+>
+> **The meshes are © Aldebaran, licensed under [CC BY-NC-ND 4.0](LICENSE-meshes): non-commercial use only.** This repository's Apache-2.0 license covers its build script, not the meshes.
 
 ## Getting the meshes
 
